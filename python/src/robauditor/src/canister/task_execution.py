@@ -26,7 +26,10 @@ from .attachment import (
     deactivate_kinematic_attachment,
     object_pose,
 )
-from .recovery_execution import execute_recovery_via_backend
+from .recovery_execution import (
+    execute_recovery_via_backend,
+    show_broken_canister_fragments,
+)
 from .visualization import save_observation, hold_viewer_after_recovery
 
 
@@ -383,6 +386,7 @@ def run_canister_pick_and_place(
             model=model,
             data=data,
             mujoco_module=mujoco,
+            confirm_before_execution=getattr(args, "interactive_recovery", False),
         )
         ino_result = execute_recovery_via_backend(
             failure,
@@ -481,6 +485,23 @@ def run_canister_pick_and_place(
             arm_name,
             object_body_name=runtime.get_canister_body(),
         )
+
+        attachment = runtime.get_attachment()
+        if attachment is not None:
+            rel_pos = np.asarray(attachment["rel_pos"], dtype=float)
+            rel_quat = np.asarray(attachment["rel_quat"], dtype=float)
+
+            print("[attachment diagnostic] reference frame:",
+                attachment["reference_frame"])
+            print("[attachment diagnostic] object:",
+                attachment["object_body_name"])
+            print("[attachment diagnostic] relative position (m):",
+                np.round(rel_pos, 6))
+            print("[attachment diagnostic] relative position norm (mm):",
+                round(float(np.linalg.norm(rel_pos) * 1000.0), 2))
+            print("[attachment diagnostic] relative quaternion:",
+                np.round(rel_quat, 6))
+
         if not attachment_active:
             raise RuntimeError(
                 "Kinematic demo attachment could not be activated"
@@ -503,6 +524,8 @@ def run_canister_pick_and_place(
             "[verification] canister lifted by "
             f"{np.linalg.norm(after_lift - before_grasp):.3f} m"
         )
+        # Inject breakage only after the canister has been visibly lifted.
+        failure_injector.check("object_broken")
 
         # Preserve the grasp orientation for the entire transfer.
         carry_rot = tool_rot.copy()
@@ -556,8 +579,22 @@ def run_canister_pick_and_place(
         placement_safe_waypoint = pre_place.copy()
         failure_injector.check("placement")
 
+        # Diagnose the carried-object pose before releasing the attachment.
+        active_object_name = runtime.get_canister_body()
+        before_release_pos, _ = object_pose(model, data, active_object_name)
+        print(
+            "[diagnostic] object before release:",
+            np.asarray(before_release_pos, dtype=float).copy(),
+        )
+
         # Release attachment, open gripper, and allow the canister to settle.
         deactivate_kinematic_attachment()
+        mujoco.mj_forward(model, data)
+        after_detach_pos, _ = object_pose(model, data, active_object_name)
+        print(
+            "[diagnostic] object immediately after detach:",
+            np.asarray(after_detach_pos, dtype=float).copy(),
+        )
         set_gripper(model, data, arm_name, 0.0, ticks=450)
 
         # Retract vertically after release.
@@ -575,6 +612,77 @@ def run_canister_pick_and_place(
             mujoco.mj_step(model, data)
             if viewer is not None and step % 100 == 0:
                 viewer.sync()
+
+        # Report collision configuration and world-space geom positions for
+        # the active task object after settling.
+        active_body_id = mujoco.mj_name2id(
+            model, mujoco.mjtObj.mjOBJ_BODY, runtime.get_canister_body()
+        )
+        print("[diagnostic] active object collision geometry:")
+        if active_body_id < 0:
+            print("[diagnostic] active object body was not found in the model")
+        else:
+            for geom_id in range(model.ngeom):
+                if int(model.geom_bodyid[geom_id]) == active_body_id:
+                    print(
+                        "  ",
+                        mujoco.mj_id2name(
+                            model, mujoco.mjtObj.mjOBJ_GEOM, geom_id
+                        ),
+                        "contype =", int(model.geom_contype[geom_id]),
+                        "conaffinity =", int(model.geom_conaffinity[geom_id]),
+                        "world position =", data.geom_xpos[geom_id].copy(),
+                    )
+
+        # Dump contacts involving the active object and identify whether it
+        # is supported by either tray body, another object, or the floor.
+        active_geom_ids = {
+            geom_id
+            for geom_id in range(model.ngeom)
+            if int(model.geom_bodyid[geom_id]) == active_body_id
+        } if active_body_id >= 0 else set()
+        print("[diagnostic] active object contacts after settling:")
+        active_contact_count = 0
+        for contact_index in range(data.ncon):
+            contact = data.contact[contact_index]
+            geom1 = int(contact.geom1)
+            geom2 = int(contact.geom2)
+            if geom1 not in active_geom_ids and geom2 not in active_geom_ids:
+                continue
+            active_contact_count += 1
+            other_geom = geom2 if geom1 in active_geom_ids else geom1
+            other_geom_name = mujoco.mj_id2name(
+                model, mujoco.mjtObj.mjOBJ_GEOM, other_geom
+            )
+            other_body = int(model.geom_bodyid[other_geom])
+            other_body_name = mujoco.mj_id2name(
+                model, mujoco.mjtObj.mjOBJ_BODY, other_body
+            )
+            print(
+                f"  contact {contact_index}: other_geom={other_geom_name!r}, "
+                f"other_body={other_body_name!r}, "
+                f"dist={float(contact.dist):.6f} m, "
+                f"position={np.asarray(contact.pos).copy()}"
+            )
+        if active_contact_count == 0:
+            print("[diagnostic] NO CONTACTS involving the active canister.")
+        print("[diagnostic] tray/floor collision geoms:")
+        for geom_id in range(model.ngeom):
+            body_id = int(model.geom_bodyid[geom_id])
+            body_name = mujoco.mj_id2name(
+                model, mujoco.mjtObj.mjOBJ_BODY, body_id
+            )
+            if body_name in {"Pump1", "Pump2", "yellow_floor", "map"}:
+                print(
+                    "  ",
+                    mujoco.mj_id2name(
+                        model, mujoco.mjtObj.mjOBJ_GEOM, geom_id
+                    ),
+                    "body =", body_name,
+                    "contype =", int(model.geom_contype[geom_id]),
+                    "conaffinity =", int(model.geom_conaffinity[geom_id]),
+                    "world position =", data.geom_xpos[geom_id].copy(),
+                )
 
         final_pos, _ = object_pose(
             model, data, runtime.get_canister_body()
@@ -655,6 +763,7 @@ def run_canister_pick_and_place(
             model=model,
             data=data,
             mujoco_module=mujoco,
+            confirm_before_execution=getattr(args, "interactive_recovery", False),
         )
 
         if failure.stage == "pre_grasp":
@@ -693,6 +802,35 @@ def run_canister_pick_and_place(
                     "GOB grasp recovery unexpectedly left an active "
                     "attachment; refusing to restart."
                 )
+        elif failure.stage == "object_broken":
+            print("[recovery-execution] breakage detected; routing to INO")
+            if runtime.get_canister_body() != "canister1":
+                raise RuntimeError(
+                    "INO breakage recovery expected the original canister; refusing substitution."
+                )
+            # Snapshot and expose the fragments before detaching the payload.
+            show_broken_canister_fragments(model, data)
+            deactivate_kinematic_attachment()
+            if runtime.get_attachment() is not None:
+                raise RuntimeError(
+                    "Could not clear the broken canister attachment; refusing INO."
+                )
+            ino_result = execute_recovery_via_backend(
+                failure, outcome, model, data
+            )
+            _require_verified_recovery(ino_result, "INO", "object_broken")
+            if runtime.get_canister_body() != "replacement_canister":
+                raise RuntimeError(
+                    "INO did not activate replacement_canister; refusing restart."
+                )
+            if runtime.get_attachment() is not None:
+                raise RuntimeError(
+                    "INO completed with an active attachment; refusing restart."
+                )
+            print(
+                "[task-resume] broken canister replaced by replacement_canister; "
+                "restarting from perception."
+            )
         elif failure.stage == "transfer":
             print("[recovery-execution] attempting validated GBB recovery")
             gbb_result = execute_recovery_via_backend(
@@ -897,7 +1035,7 @@ def run_canister_pick_and_place(
         # perception and the complete pick-and-place sequence. Do not blindly
         # restart after transfer/insertion/placement: those recoveries can leave
         # the canister attached at a waypoint and require stage-specific resume.
-        if failure.stage in {"pre_grasp", "grasp"}:
+        if failure.stage in {"pre_grasp", "grasp", "object_broken"}:
             max_task_restarts = 2
             if _recovery_attempt >= max_task_restarts:
                 raise RuntimeError(

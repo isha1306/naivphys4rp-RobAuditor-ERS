@@ -26,14 +26,13 @@ def move_to_joint_target(
     settle_ticks: int = 40,
     final_ticks: int = 600,
 ) -> None:
-    """
-    Move an arm through interpolated joint configurations.
+    """Move an arm through interpolated joint configurations.
 
     ``settle_ticks`` and ``final_ticks`` are retained for call-site
     compatibility with the original motion API. This kinematic demo routine
     does not step the physics for those durations; it writes qpos directly.
     """
-    del settle_ticks, final_ticks  # Explicitly document that these are unused.
+    del settle_ticks, final_ticks
 
     mujoco = runtime.get_mujoco()
     q_target = np.asarray(q_target, dtype=float)
@@ -54,8 +53,6 @@ def move_to_joint_target(
         q_target,
         max_step=0.012,
     ):
-        # The passive viewer renders on another thread. Protect shared MuJoCo
-        # state while changing qpos or forwarding the model.
         with viewer_data_lock():
             data.qpos[qpos_ids] = joint_position
             mujoco.mj_forward(model, data)

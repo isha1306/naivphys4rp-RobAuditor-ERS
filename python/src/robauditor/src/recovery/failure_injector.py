@@ -13,6 +13,7 @@ FAILURE_STAGES = (
     "insertion",
     "placement",
     "object_unavailable",
+    "object_broken",
 )
 
 

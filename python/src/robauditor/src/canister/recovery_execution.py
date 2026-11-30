@@ -31,6 +31,29 @@ from recovery.mujoco_recovery_backend import (
 from recovery.simulation_recovery_adapter import build_failure_context
 
 
+def _attachment_reference_pose(data, attachment):
+    """Return the live pose of the attachment reference frame.
+
+    Current attachments are relative to the controlled tool site (site_id).
+    The mount_id branch preserves compatibility with older attachment states.
+    """
+    if "site_id" in attachment:
+        site_id = int(attachment["site_id"])
+        return (
+            np.asarray(data.site_xpos[site_id], dtype=float).copy(),
+            np.asarray(data.site_xmat[site_id], dtype=float).reshape(3, 3).copy(),
+        )
+    if "mount_id" in attachment:
+        mount_id = int(attachment["mount_id"])
+        return (
+            np.asarray(data.xpos[mount_id], dtype=float).copy(),
+            np.asarray(data.xmat[mount_id], dtype=float).reshape(3, 3).copy(),
+        )
+    raise RuntimeError(
+        "Active attachment has neither site_id nor legacy mount_id reference."
+    )
+
+
 def _find_free_joint_id(model, body_id: int, body_name: str) -> int:
     """Return a body's free-joint ID, or raise a descriptive error."""
     mujoco = runtime.get_mujoco()
@@ -306,7 +329,6 @@ def execute_gbb_transfer_recovery(
         raise RuntimeError("GBB last-safe waypoint must be a finite 3D position.")
 
     attachment = runtime.get_attachment()
-    mount_id = int(attachment["mount_id"])
     object_id = int(attachment["object_id"])
     site_id = get_name_id(
         model, runtime.get_mujoco().mjtObj.mjOBJ_SITE, ARM_SPECS[arm_name]["site"]
@@ -333,8 +355,7 @@ def execute_gbb_transfer_recovery(
     if runtime.get_attachment() is None:
         raise RuntimeError("GBB postcondition failed: attachment was lost.")
 
-    mount_pos = data.xpos[mount_id].copy()
-    mount_rot = data.xmat[mount_id].reshape(3, 3).copy()
+    mount_pos, mount_rot = _attachment_reference_pose(data, attachment)
     expected_canister_pos = (
         mount_pos + mount_rot @ np.asarray(attachment["rel_pos"], dtype=float)
     )
@@ -410,14 +431,12 @@ def execute_gob_placement_recovery(
 
     attachment = runtime.get_attachment()
     object_id = int(attachment["object_id"])
-    mount_id = int(attachment["mount_id"])
     site_id = get_name_id(
         model, runtime.get_mujoco().mjtObj.mjOBJ_SITE, ARM_SPECS[arm_name]["site"]
     )
 
     object_start = data.xpos[object_id].copy()
-    mount_pos = data.xpos[mount_id].copy()
-    mount_rot = data.xmat[mount_id].reshape(3, 3).copy()
+    mount_pos, mount_rot = _attachment_reference_pose(data, attachment)
     rel_start = mount_rot.T @ (object_start - mount_pos)
 
     start_tool = data.site_xpos[site_id].copy()
@@ -434,8 +453,7 @@ def execute_gob_placement_recovery(
     waypoint_error = float(np.linalg.norm(final_tool - waypoint))
     object_end = data.xpos[object_id].copy()
     object_motion = float(np.linalg.norm(object_end - object_start))
-    mount_pos_end = data.xpos[mount_id].copy()
-    mount_rot_end = data.xmat[mount_id].reshape(3, 3).copy()
+    mount_pos_end, mount_rot_end = _attachment_reference_pose(data, attachment)
     rel_end = mount_rot_end.T @ (object_end - mount_pos_end)
     attachment_error = float(np.linalg.norm(rel_end - rel_start))
 
@@ -512,14 +530,12 @@ def execute_ina_insertion_recovery(
 
     attachment = runtime.get_attachment()
     object_id = int(attachment["object_id"])
-    mount_id = int(attachment["mount_id"])
     site_id = get_name_id(
         model, runtime.get_mujoco().mjtObj.mjOBJ_SITE, ARM_SPECS[arm_name]["site"]
     )
 
     def attachment_error_now():
-        mount_pos = data.xpos[mount_id].copy()
-        mount_rot = data.xmat[mount_id].reshape(3, 3).copy()
+        mount_pos, mount_rot = _attachment_reference_pose(data, attachment)
         expected = (
             mount_pos
             + mount_rot @ np.asarray(attachment["rel_pos"], dtype=float)
@@ -656,10 +672,8 @@ def execute_ess_stop_recovery(model, data, arm_name, recovery_plan,
     attached_rel_start = None
     if attachment is not None:
         object_id = attachment["object_id"]
-        mount_id = attachment["mount_id"]
         attached_object_start = data.xpos[object_id].copy()
-        mount_pos = data.xpos[mount_id].copy()
-        mount_rot = data.xmat[mount_id].reshape(3, 3).copy()
+        mount_pos, mount_rot = _attachment_reference_pose(data, attachment)
         attached_rel_start = mount_rot.T @ (attached_object_start - mount_pos)
 
     # Hold the current joint configuration and clear arm joint velocities.
@@ -699,11 +713,9 @@ def execute_ess_stop_recovery(model, data, arm_name, recovery_plan,
     attachment_error = None
     if attachment is not None:
         object_id = attachment["object_id"]
-        mount_id = attachment["mount_id"]
         final_object = data.xpos[object_id].copy()
         object_drift = float(np.linalg.norm(final_object - attached_object_start))
-        mount_pos = data.xpos[mount_id].copy()
-        mount_rot = data.xmat[mount_id].reshape(3, 3).copy()
+        mount_pos, mount_rot = _attachment_reference_pose(data, attachment)
         final_rel = mount_rot.T @ (final_object - mount_pos)
         attachment_error = float(np.linalg.norm(final_rel - attached_rel_start))
         if object_drift > 0.005 or attachment_error > 0.005:
@@ -730,13 +742,242 @@ def execute_ess_stop_recovery(model, data, arm_name, recovery_plan,
     return True
 
 
-def execute_ino_replacement_recovery(model, data, recovery_plan):
-    """Activate a precompiled replacement canister for a validated INO plan.
+def show_broken_canister_fragments(model, data):
+    """Reveal irregular translucent mesh shards scattered over the tabletop."""
+    from .scene import BROKEN_FRAGMENT_BODIES
 
-    The original canister is moved out of the task workspace to represent an
-    unavailable object. The replacement's free-joint pose is set to the
-    original pose. This is a deterministic MuJoCo scene substitution, not
-    physical object acquisition or grasp verification.
+    mujoco = runtime.get_mujoco()
+    original_id = get_name_id(
+        model, mujoco.mjtObj.mjOBJ_BODY, INITIAL_CANISTER_BODY
+    )
+    original_joint_id = _find_free_joint_id(
+        model, original_id, INITIAL_CANISTER_BODY
+    )
+    original_qpos_address = int(model.jnt_qposadr[original_joint_id])
+
+    # The breakage trigger occurs after lifting. Use the compiled initial
+    # free-joint pose to recover the canister's original tabletop footprint.
+    initial_pose = np.asarray(
+        model.qpos0[original_qpos_address:original_qpos_address + 7],
+        dtype=float,
+    ).copy()
+    origin = initial_pose[:3]
+    quaternion = initial_pose[3:7]
+    qnorm = float(np.linalg.norm(quaternion))
+    if qnorm < 1e-8:
+        raise RuntimeError("Initial canister orientation quaternion is invalid.")
+    w, x, y, z = quaternion / qnorm
+    initial_yaw = math.atan2(
+        2.0 * (w * z + x * y),
+        1.0 - 2.0 * (y * y + z * z),
+    )
+
+    # Find the named tabletop collision box anywhere in the body hierarchy.
+    # In this Tracy MJCF, table_collision is attached to child body "table",
+    # which is nested beneath "map"; it is NOT attached directly to "map".
+    mujoco.mj_forward(model, data)
+    table_geom_id = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_GEOM, "table_collision"
+    )
+    if table_geom_id < 0:
+        raise RuntimeError(
+            "The compiled model has no geom named 'table_collision'. "
+            "Cannot determine a reliable tabletop contact height."
+        )
+    if int(model.geom_type[table_geom_id]) != int(mujoco.mjtGeom.mjGEOM_BOX):
+        raise RuntimeError(
+            "'table_collision' exists but is not a box geom; "
+            "cannot calculate its top surface using box dimensions."
+        )
+
+    table_centre = np.asarray(data.geom_xpos[table_geom_id], dtype=float)
+    table_rotation = np.asarray(
+        data.geom_xmat[table_geom_id], dtype=float
+    ).reshape(3, 3)
+    table_half_size = np.asarray(
+        model.geom_size[table_geom_id], dtype=float
+    )
+    canister_in_table_frame = table_rotation.T @ (origin - table_centre)
+    if (
+        abs(canister_in_table_frame[0]) > table_half_size[0] + 0.01
+        or abs(canister_in_table_frame[1]) > table_half_size[1] + 0.01
+    ):
+        raise RuntimeError(
+            "The original canister footprint is outside table_collision; "
+            "refusing to place visual shards on an unrelated surface."
+        )
+
+    table_surface_z = float(
+        table_centre[2]
+        + np.dot(np.abs(table_rotation[2, :]), table_half_size)
+    )
+    table_geom_name = mujoco.mj_id2name(
+        model, mujoco.mjtObj.mjOBJ_GEOM, table_geom_id
+    ) or "table_collision"
+    print(
+        f"[breakage] tabletop support: {table_geom_name}, "
+        f"body_id={int(model.geom_bodyid[table_geom_id])}, "
+        f"surface_z={table_surface_z:.4f} m"
+    )
+
+    # Offsets deliberately spread fragments around, rather than under, the
+    # original canister footprint. Small roll/pitch variations add depth.
+    scatter = (
+        (-0.058, -0.020, -0.75, -0.05,  0.06),
+        (-0.030,  0.043,  0.28,  0.08, -0.04),
+        ( 0.014,  0.060,  1.10, -0.06,  0.07),
+        ( 0.058,  0.025, -0.92,  0.04,  0.02),
+        ( 0.052, -0.035,  0.62, -0.08, -0.05),
+        ( 0.008, -0.064, -1.28,  0.05,  0.08),
+        (-0.050,  0.035,  0.92, -0.03, -0.07),
+        ( 0.034,  0.006, -0.25,  0.07,  0.04),
+    )
+
+    def euler_quaternion(roll, pitch, yaw):
+        cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+        cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+        cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+        return np.array([
+            cr * cp * cy + sr * sp * sy,
+            sr * cp * cy - cr * sp * sy,
+            cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy,
+        ], dtype=float)
+
+    for name, (local_x, local_y, yaw_offset, roll, pitch) in zip(
+        BROKEN_FRAGMENT_BODIES, scatter
+    ):
+        body_id = get_name_id(model, mujoco.mjtObj.mjOBJ_BODY, name)
+        joint_id = _find_free_joint_id(model, body_id, name)
+        qadr = int(model.jnt_qposadr[joint_id])
+        dadr = int(model.jnt_dofadr[joint_id])
+
+        c, sn = math.cos(initial_yaw), math.sin(initial_yaw)
+        shard_quaternion = euler_quaternion(
+            roll, pitch, initial_yaw + yaw_offset
+        )
+        world_position = np.array([
+            origin[0] + c * local_x - sn * local_y,
+            origin[1] + sn * local_x + c * local_y,
+            table_surface_z,
+        ], dtype=float)
+        data.qpos[qadr:qadr + 3] = world_position
+        data.qpos[qadr + 3:qadr + 7] = shard_quaternion
+        data.qvel[dadr:dadr + 6] = 0.0
+
+        geom_ids = [
+            gid for gid in range(model.ngeom)
+            if int(model.geom_bodyid[gid]) == body_id
+        ]
+        if not geom_ids:
+            raise RuntimeError(f"Broken fragment '{name}' has no visual geom.")
+
+        # Compute the lowest point of this rotated mesh relative to its free
+        # body origin. The collision box's top is 5 mm below the visible
+        # tabletop mesh surface in the Tracy scene. Add a 6.5 mm clearance
+        # above the collision top so the shard sits visibly just above the
+        # rendered tabletop rather than intersecting its visual mesh. This
+        # accounts for each shard's tilt and compiled mesh vertices.
+        body_rotation_flat = np.zeros(9, dtype=float)
+        mujoco.mju_quat2Mat(body_rotation_flat, shard_quaternion)
+        body_rotation = body_rotation_flat.reshape(3, 3)
+        lowest_world_offset_z = float("inf")
+        for geom_id in geom_ids:
+            if int(model.geom_type[geom_id]) != int(mujoco.mjtGeom.mjGEOM_MESH):
+                continue
+            mesh_id = int(model.geom_dataid[geom_id])
+            vertex_start = int(model.mesh_vertadr[mesh_id])
+            vertex_count = int(model.mesh_vertnum[mesh_id])
+            vertices = np.asarray(
+                model.mesh_vert[vertex_start:vertex_start + vertex_count],
+                dtype=float,
+            )
+            geom_quaternion = np.asarray(
+                model.geom_quat[geom_id], dtype=float
+            )
+            geom_rotation_flat = np.zeros(9, dtype=float)
+            mujoco.mju_quat2Mat(geom_rotation_flat, geom_quaternion)
+            geom_rotation = geom_rotation_flat.reshape(3, 3)
+            geom_position = np.asarray(model.geom_pos[geom_id], dtype=float)
+            body_local_vertices = (
+                geom_position[None, :]
+                + (geom_rotation @ vertices.T).T
+            )
+            world_local_vertices = (body_rotation @ body_local_vertices.T).T
+            lowest_world_offset_z = min(
+                lowest_world_offset_z,
+                float(np.min(world_local_vertices[:, 2])),
+            )
+
+        if not np.isfinite(lowest_world_offset_z):
+            raise RuntimeError(
+                f"Could not calculate mesh bounds for broken fragment '{name}'."
+            )
+        tabletop_visual_clearance = 0.0065
+        world_position[2] = (
+            table_surface_z - lowest_world_offset_z
+            + tabletop_visual_clearance
+        )
+        data.qpos[qadr:qadr + 3] = world_position
+
+        for geom_id in geom_ids:
+            # Preserve the translucent bottle tint authored in scene.py.
+            model.geom_contype[geom_id] = 0
+            model.geom_conaffinity[geom_id] = 0
+
+        print(
+            f"[breakage] {name}: mesh shard resting position="
+            f"({world_position[0]:.3f}, {world_position[1]:.3f}, "
+            f"{world_position[2]:.3f})"
+        )
+
+    # Hide the intact original after all visual shards have been positioned.
+    for geom_id in range(model.ngeom):
+        if int(model.geom_bodyid[geom_id]) == original_id:
+            model.geom_rgba[geom_id, 3] = 0.0
+            model.geom_contype[geom_id] = 0
+            model.geom_conaffinity[geom_id] = 0
+
+    mujoco.mj_forward(model, data)
+    viewer = runtime.get_active_viewer()
+    if viewer is not None:
+        try:
+            viewer.cam.lookat[:] = np.array([
+                origin[0], origin[1], table_surface_z + 0.025
+            ])
+            viewer.cam.distance = 0.36
+            viewer.cam.azimuth = 135.0
+            viewer.cam.elevation = -28.0
+        except (AttributeError, TypeError, ValueError) as exc:
+            print(f"[breakage] viewer camera could not be repositioned: {exc}")
+
+    sync_viewer()
+    print(
+        "[breakage] intact canister hidden; eight irregular translucent "
+        "bottle-wall mesh shards revealed on the tabletop"
+    )
+    print(
+        "[breakage] inspection pause: inspect the mesh shards in MuJoCo, "
+        "then press Enter in this terminal to continue with INO."
+    )
+    try:
+        input()
+    except EOFError:
+        print(
+            "[breakage] no interactive terminal available; continuing "
+            "without inspection pause."
+        )
+
+
+def execute_ino_replacement_recovery(model, data, recovery_plan):
+    """Activate a precompiled replacement canister at the scene's initial pose.
+
+    The original object may be elevated or displaced when breakage is detected.
+    INO must not copy that failure-time pose: the task restarts from perception
+    and expects a fresh object at the original scene location. The replacement
+    pose is therefore restored from the model's compiled initial qpos (qpos0).
+    This is deterministic MuJoCo scene substitution, not physical acquisition
+    or grasp verification.
     """
 
     from recovery.models import PlanStatus, RecoveryStrategy
@@ -773,11 +1014,12 @@ def execute_ino_replacement_recovery(model, data, recovery_plan):
             "INO replacement cannot run while a kinematic attachment is active."
         )
 
+    mujoco = runtime.get_mujoco()
     original_body_id = get_name_id(
-        model, runtime.get_mujoco().mjtObj.mjOBJ_BODY, INITIAL_CANISTER_BODY
+        model, mujoco.mjtObj.mjOBJ_BODY, INITIAL_CANISTER_BODY
     )
     replacement_body_id = get_name_id(
-        model, runtime.get_mujoco().mjtObj.mjOBJ_BODY, REPLACEMENT_CANISTER_BODY
+        model, mujoco.mjtObj.mjOBJ_BODY, REPLACEMENT_CANISTER_BODY
     )
     original_joint_id = _find_free_joint_id(
         model, original_body_id, INITIAL_CANISTER_BODY
@@ -790,36 +1032,76 @@ def execute_ino_replacement_recovery(model, data, recovery_plan):
     original_dof_address = int(model.jnt_dofadr[original_joint_id])
     replacement_dof_address = int(model.jnt_dofadr[replacement_joint_id])
 
-    original_pose = data.qpos[
+    # Keep the failure-time pose only for moving the unavailable original
+    # away. Do not use it as the replacement pose: at object_broken this pose
+    # is already elevated because the original has been lifted by the robot.
+    failure_pose = data.qpos[
         original_qpos_address:original_qpos_address + 7
     ].copy()
-    if not np.all(np.isfinite(original_pose)):
-        raise RuntimeError("Original canister pose is not finite.")
+    initial_pose = np.asarray(
+        model.qpos0[
+            original_qpos_address:original_qpos_address + 7
+        ],
+        dtype=float,
+    ).copy()
+
+    if not np.all(np.isfinite(failure_pose)):
+        raise RuntimeError("Original canister failure-time pose is not finite.")
+    if not np.all(np.isfinite(initial_pose)):
+        raise RuntimeError("Compiled initial canister pose is not finite.")
+    quaternion_norm = float(np.linalg.norm(initial_pose[3:7]))
+    if quaternion_norm < 1e-8:
+        raise RuntimeError("Compiled initial canister quaternion is invalid.")
+    initial_pose[3:7] /= quaternion_norm
 
     print("[recovery-execution] INO substituting unavailable canister")
+    print(
+        "[recovery-execution] restoring replacement to compiled initial pose "
+        f"{np.round(initial_pose[:3], 4).tolist()}"
+    )
+
     # Move the unavailable original out of the workspace.
     data.qpos[original_qpos_address:original_qpos_address + 3] = (
-        original_pose[:3] + np.array([0.0, 0.0, -10.0])
+        failure_pose[:3] + np.array([0.0, 0.0, -10.0])
     )
     data.qvel[original_dof_address:original_dof_address + 6] = 0.0
 
-    # Introduce the replacement at the original task-object pose.
+    # Place the replacement at the model's initial scene pose, not at the
+    # elevated failure-time pose. Its free-joint orientation is restored too.
     data.qpos[
         replacement_qpos_address:replacement_qpos_address + 7
-    ] = original_pose
-
+    ] = initial_pose
     data.qvel[replacement_dof_address:replacement_dof_address + 6] = 0.0
 
-    runtime.get_mujoco().mj_forward(model, data)
+    mujoco.mj_forward(model, data)
 
-    replacement_position, _ = object_pose(
+    replacement_position, _replacement_rotation = object_pose(
         model, data, REPLACEMENT_CANISTER_BODY
     )
-    position_error = float(np.linalg.norm(replacement_position - original_pose[:3]))
-    if position_error > 1e-6:
+    position_error = float(
+        np.linalg.norm(replacement_position - initial_pose[:3])
+    )
+
+    # object_pose() returns a 3x3 rotation matrix as its second value.
+    # MuJoCo's data.xquat stores the body's world quaternion in w,x,y,z order.
+    # Compare those quaternion representations directly; do not dot a matrix
+    # with the 4-element free-joint quaternion.
+    replacement_quaternion = np.asarray(
+        data.xquat[replacement_body_id], dtype=float
+    ).copy()
+    quaternion_alignment = abs(
+        float(np.dot(replacement_quaternion, initial_pose[3:7]))
+    )
+    orientation_error = 2.0 * math.acos(
+        float(np.clip(quaternion_alignment, -1.0, 1.0))
+    )
+
+    if position_error > 1e-6 or orientation_error > 1e-6:
         raise RuntimeError(
-            "INO postcondition failed: replacement pose differs from the "
-            f"original canister pose by {position_error:.6f} m."
+            "INO postcondition failed: replacement does not match the "
+            "compiled initial pose "
+            f"(position={position_error:.6f} m, "
+            f"orientation={orientation_error:.6f} rad)."
         )
 
     original_position, _ = object_pose(model, data, INITIAL_CANISTER_BODY)
@@ -829,19 +1111,22 @@ def execute_ino_replacement_recovery(model, data, recovery_plan):
             "was not removed from the task workspace."
         )
 
-    # All downstream perception, planning, attachment, and verification
-    # functions use this active object name.
     runtime.set_canister_body(REPLACEMENT_CANISTER_BODY)
 
     print("[recovery-execution] replacement body: present")
     print(
-        "[recovery-execution] replacement pose error: "
+        "[recovery-execution] replacement initial-pose error: "
         f"{position_error * 1000:.3f} mm"
+    )
+    print(
+        "[recovery-execution] replacement orientation error: "
+        f"{orientation_error:.6f} rad"
     )
     print("[recovery-execution] original canister: moved out of workspace")
     print("[recovery-execution] active task object: replacement_canister")
     print("[recovery-execution] INO recovery: SUCCEEDED")
     return True
+
 
 def execute_recovery_via_backend(
     failure,
@@ -873,6 +1158,19 @@ def execute_recovery_via_backend(
     backend = build_mujoco_recovery_backend(callbacks)
     context = build_failure_context(failure)
 
+    print(
+        "[recovery-backend] registered simulation actions: "
+        + ", ".join(sorted(callbacks))
+    )
+    if outcome is not None and getattr(outcome, "plan", None) is not None:
+        requested_actions = [action.name for action in outcome.plan.actions]
+        missing_actions = [name for name in requested_actions if name not in callbacks]
+        if missing_actions:
+            print(
+                "[recovery-backend] requested action(s) have no registered "
+                "executor: " + ", ".join(missing_actions)
+            )
+
     def verify_simulation_postconditions(recovery_plan, recovery_context):
         # Each recovery callback performs its action-specific checks. This
         # shared check adds a final live-state sanity check before success is
@@ -886,10 +1184,8 @@ def execute_recovery_via_backend(
 
         attachment = runtime.get_attachment()
         if attachment is not None:
-            mount_id = int(attachment["mount_id"])
             object_id = int(attachment["object_id"])
-            mount_pos = np.asarray(data.xpos[mount_id], dtype=float)
-            mount_rot = np.asarray(data.xmat[mount_id], dtype=float).reshape(3, 3)
+            mount_pos, mount_rot = _attachment_reference_pose(data, attachment)
             expected_object_pos = (
                 mount_pos
                 + mount_rot @ np.asarray(attachment["rel_pos"], dtype=float)
@@ -919,6 +1215,20 @@ def execute_recovery_via_backend(
                 "[recovery-backend] executed actions: "
                 + ", ".join(execution.executed_actions)
             )
+        if not execution.success:
+            print(
+                "[recovery-backend] failed action: "
+                f"{execution.failed_action or '<not reported>'}"
+            )
+            print(
+                "[recovery-backend] executor detail: "
+                f"{execution.message}"
+            )
+            if execution.details:
+                print(
+                    "[recovery-backend] executor diagnostics: "
+                    f"{execution.details}"
+                )
     if result.status.value != "SUCCEEDED":
         raise RuntimeError(
             "Recovery orchestration did not complete safely: " + result.message

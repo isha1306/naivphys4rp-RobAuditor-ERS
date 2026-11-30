@@ -63,6 +63,16 @@ STAGE_POLICIES = {
             "replacement_type": "canister",
         },
     },
+    "object_broken": {
+        "action": "introduce_replacement_canister",
+        "strategy": RecoveryStrategy.INO,
+        "risk": 0.2,
+        "parameters": {
+            "missing_object": "canister",
+            "replacement_object": "replacement_canister",
+            "replacement_type": "canister",
+        },
+    },
 }
 
 # Distinct synthetic roles and confidence values. These are deliberately
@@ -80,7 +90,7 @@ def build_failure_context(failure, attempt_count=0, max_attempts=3):
     """Build a minimal context for a deterministic simulation failure."""
 
     stage = failure.stage
-    object_unavailable = stage == "object_unavailable"
+    object_unavailable = stage in {"object_unavailable", "object_broken"}
 
     object_state = {
         "name": "canister",
@@ -117,6 +127,7 @@ def build_failure_context(failure, attempt_count=0, max_attempts=3):
             "failure_id": failure.failure_id,
             "failure_stage": stage,
             "object_unavailable": object_unavailable,
+            "object_broken": stage == "object_broken",
             "verifier_fixture": "synthetic_role_ensemble",
         },
     )
@@ -139,7 +150,7 @@ def build_test_verifier_results(failure):
             parameters=dict(policy.get("parameters", {})),
             description=(
                 "Synthetic proposal to introduce a replacement canister."
-                if failure.stage == "object_unavailable"
+                if failure.stage in {"object_unavailable", "object_broken"}
                 else "Synthetic recovery action for ensemble adapter testing."
             ),
             estimated_risk=policy["risk"],
@@ -160,7 +171,7 @@ def build_test_verifier_results(failure):
                 "synthetic": True,
                 "verifier_role": verifier_id,
                 "focus": focus,
-                "object_substitution": failure.stage == "object_unavailable",
+                "object_substitution": failure.stage in {"object_unavailable", "object_broken"},
             },
         )
 
@@ -296,9 +307,9 @@ def build_state_based_verifier_results(failure, model, data, mujoco_module):
             return (policy["action"], policy["strategy"], policy["risk"],
                     "The expected task transition was not completed; restore the stage checkpoint.")
         # Object-state-specific recovery follows the measured object condition.
-        if not snapshot.get("canister_available", False):
+        if failure.stage == "object_broken" or not snapshot.get("canister_available", False):
             return ("introduce_replacement_canister", RecoveryStrategy.INO, 0.2,
-                    "The required canister is unavailable; propose an object substitution.")
+                    "The required canister is broken or unavailable; propose an object substitution.")
         if failure.stage == "grasp" and snapshot.get("canister_gripper_contact_count", 0) < 2:
             return ("return_to_pre_grasp", RecoveryStrategy.GOB, 0.2,
                     "The canister is not securely contacted by both gripper pads; retreat to a safe pre-grasp state.")
@@ -372,7 +383,10 @@ def build_simulation_recovery_manager(
         random_seed=random_seed,
     )
 
-def process_injected_failure(failure, manager=None, model=None, data=None, mujoco_module=None):
+def process_injected_failure(
+    failure, manager=None, model=None, data=None, mujoco_module=None,
+    confirm_before_execution=False,
+):
     """Synthesize and validate a plan; deliberately do not execute robot actions."""
 
     if not isinstance(failure, InjectedFailure):
@@ -446,10 +460,39 @@ def process_injected_failure(failure, manager=None, model=None, data=None, mujoc
         print("[recovery] rejected:", reason)
 
     print("[recovery] actions were NOT executed.")
-    if failure.stage == "object_unavailable":
+    if failure.stage in {"object_unavailable", "object_broken"}:
         print(
             "[recovery] INO note: replacement-object introduction is proposed "
             "but no object has been spawned by this adapter."
         )
+
+    if confirm_before_execution:
+        plan_status = (
+            getattr(outcome.plan.status, "value", outcome.plan.status)
+            if outcome.plan is not None else None
+        )
+        if outcome.plan is None or plan_status != "VALIDATED":
+            raise RuntimeError(
+                "Recovery plan was not validated; refusing to wait or execute."
+            )
+        print("\n[operator-confirmation] The recovery plan is validated.")
+        print("[operator-confirmation] Press Enter to execute the proposed strategy.")
+        print("[operator-confirmation] Type q and press Enter to abort.")
+        try:
+            response = input("[operator-confirmation] > ").strip().lower()
+        except EOFError as exc:
+            raise RuntimeError(
+                "No interactive input available; refusing recovery execution."
+            ) from exc
+        if response in {"q", "quit", "n", "no", "abort"}:
+            raise RuntimeError(
+                "Recovery execution cancelled by operator; simulation remains at failure state."
+            )
+        if response:
+            print(
+                "[operator-confirmation] Non-empty response ignored; "
+                "continuing because Enter was pressed."
+            )
+        print("[operator-confirmation] confirmed; recovery execution may proceed.")
 
     return outcome

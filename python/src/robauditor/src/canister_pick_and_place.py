@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import random
 from pathlib import Path
 import sys
 
@@ -142,6 +143,28 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Inject one deterministic failure at the selected simulation stage.",
     )
     parser.add_argument(
+        "--random-failure",
+        action="store_true",
+        help=(
+            "Randomly inject one task-resumable failure (INA, GOB, GBB or INO) "
+            "during this simulation run."
+        ),
+    )
+    parser.add_argument(
+        "--failure-seed",
+        type=int,
+        default=None,
+        help="Seed for reproducible random failure-stage selection.",
+    )
+    parser.add_argument(
+        "--interactive-recovery",
+        action="store_true",
+        help=(
+            "Pause after a recovery plan is validated; press Enter to execute "
+            "it or type q to abort. Random-failure mode enables this automatically."
+        ),
+    )
+    parser.add_argument(
         "--recovery-selection-policy",
         choices=("confidence", "consensus"),
         default="confidence",
@@ -200,6 +223,9 @@ def validate_arguments(args: argparse.Namespace, parser: argparse.ArgumentParser
         parser.error("--joint-position-perturb-deg is limited to 2 degrees")
     if args.joint_velocity_perturb_rad_s > 0.5:
         parser.error("--joint-velocity-perturb-rad-s is limited to 0.5 rad/s")
+
+    if args.random_failure and args.inject_failure is not None:
+        parser.error("--random-failure cannot be combined with --inject-failure")
 
     if args.recovery_candidate_count < 1:
         parser.error("--recovery-candidate-count must be at least 1")
@@ -265,6 +291,28 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_argument_parser()
     args = parser.parse_args(argv)
     validate_arguments(args, parser)
+
+    # Choose one representative failure stage for each of the six recovery
+    # strategies.  The stage-to-strategy mapping is defined by the verifier
+    # ensemble in simulation_recovery_adapter.py.  HIC and ESS are included
+    # intentionally: they execute a human handoff / controlled stop and do
+    # not claim automatic task completion.
+    if args.random_failure:
+        strategy_representative_stages = (
+            "perception",   # HIC: human intervention
+            "pre_grasp",    # INA: introduce a new approach
+            "grasp",        # GOB: grasp object back / restore grasp checkpoint
+            "lift",         # ESS: emergency/safe stop
+            "transfer",     # GBB: go back to a safe waypoint
+            "object_broken",# INO: introduce replacement object
+        )
+        chooser = random.Random(args.failure_seed)
+        args.inject_failure = chooser.choice(strategy_representative_stages)
+        args.interactive_recovery = True
+        print(
+            "[random-failure] selected stage="
+            f"{args.inject_failure} (seed={args.failure_seed})"
+        )
 
     recovery_manager = build_simulation_recovery_manager(
         selection_policy=args.recovery_selection_policy,

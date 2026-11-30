@@ -18,6 +18,10 @@ from .config import (
     REPLACEMENT_CANISTER_BODY,
 )
 
+BROKEN_FRAGMENT_BODIES = tuple(
+    f"broken_canister_fragment_{i}" for i in range(1, 9)
+)
+
 
 def named_id(model, object_type, name: str, required: bool = True) -> int:
     """
@@ -145,6 +149,7 @@ def load_model_with_meshdir(xml_path: Path, meshdir: Path):
         INITIAL_CANISTER_BODY,
         "Pump1",
         "Pump2",
+        *BROKEN_FRAGMENT_BODIES,
     }
 
     removed = []
@@ -188,6 +193,61 @@ def load_model_with_meshdir(xml_path: Path, meshdir: Path):
             )
 
     worldbody.append(replacement)
+
+    # Precompiled irregular, visual-only bottle shards. Mesh vertices and
+    # faces are embedded in MJCF; no external mesh files are required.
+    asset = root.find("asset")
+    if asset is None:
+        asset = ET.Element("asset")
+        root.insert(list(root).index(worldbody), asset)
+
+    shard_rgba = (
+        (0.62, 0.82, 0.91, 0.58), (0.70, 0.88, 0.94, 0.62),
+        (0.56, 0.77, 0.88, 0.55), (0.76, 0.90, 0.95, 0.60),
+        (0.64, 0.84, 0.93, 0.56), (0.72, 0.87, 0.93, 0.64),
+        (0.58, 0.80, 0.91, 0.58), (0.68, 0.86, 0.94, 0.60),
+    )
+    shard_polygons = (
+        ((-.022,-.006),(-.010,-.014),(.006,-.010),(.019,-.002),(.012,.006),(-.006,.010)),
+        ((-.018,-.004),(-.008,-.012),(.014,-.008),(.021,.001),(.004,.008),(-.013,.006)),
+        ((-.014,-.008),(.001,-.014),(.017,-.004),(.012,.009),(-.004,.012),(-.017,.002)),
+        ((-.024,-.003),(-.012,-.009),(.008,-.007),(.018,.004),(.003,.010),(-.016,.007)),
+        ((-.015,-.005),(-.004,-.013),(.012,-.006),(.016,.006),(-.002,.010),(-.013,.004)),
+        ((-.020,-.002),(-.009,-.010),(.010,-.008),(.022,.002),(.006,.009),(-.011,.006)),
+        ((-.012,-.006),(.002,-.012),(.015,-.003),(.010,.008),(-.006,.009),(-.014,.001)),
+        ((-.018,-.004),(-.006,-.011),(.009,-.007),(.016,.003),(.001,.010),(-.014,.005)),
+    )
+    for index, (polygon, rgba) in enumerate(zip(shard_polygons, shard_rgba), 1):
+        n = len(polygon)
+        vertices = []
+        for layer in (-1.0, 1.0):
+            for x, y in polygon:
+                z_curve = 0.0007 * (x / 0.022) ** 2 - 0.00035 * (y / 0.014) ** 2
+                vertices.extend((x, y, layer * 0.00085 + z_curve))
+        faces = []
+        for j in range(1, n - 1):
+            faces.extend(((n, n+j, n+j+1), (0, j+1, j)))
+        for j in range(n):
+            k = (j + 1) % n
+            faces.extend(((j, k, n+k), (j, n+k, n+j)))
+        mesh_name = f"broken_canister_shard_mesh_{index}"
+        ET.SubElement(asset, "mesh", {
+            "name": mesh_name,
+            "vertex": " ".join(f"{v:.6f}" for v in vertices),
+            "face": " ".join(str(v) for face in faces for v in face),
+        })
+        fragment_name = f"broken_canister_fragment_{index}"
+        fragment = ET.SubElement(worldbody, "body", {
+            "name": fragment_name, "pos": "0 0 -10"
+        })
+        ET.SubElement(fragment, "joint", {
+            "name": f"{fragment_name}_free", "type": "free", "damping": "0.02"
+        })
+        ET.SubElement(fragment, "geom", {
+            "name": f"{fragment_name}_geom", "type": "mesh", "mesh": mesh_name,
+            "rgba": " ".join(str(v) for v in rgba),
+            "contype": "0", "conaffinity": "0", "density": "900",
+        })
 
     present_bodies = {
         child.get("name")
