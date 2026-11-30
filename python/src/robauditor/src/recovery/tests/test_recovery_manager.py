@@ -1,4 +1,4 @@
-from .models import (
+from recovery.models import (
     RecoveryAction,
     RecoveryContext,
     RecoverySuggestion,
@@ -7,7 +7,7 @@ from .models import (
     PlanStatus,
 )
 
-from .recovery_manager import RecoveryManager
+from recovery.recovery_manager import RecoveryManager
 
 
 def make_context(robot_state=None, attempt_count=0):

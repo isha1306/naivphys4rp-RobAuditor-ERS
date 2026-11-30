@@ -1,11 +1,11 @@
-from .models import (
+from recovery.models import (
     RecoveryAction,
     RecoveryStrategy,
     RecoverySuggestion,
     RecoveryContext,
 )
 
-from .risk_assessor import (
+from recovery.risk_assessor import (
     RiskDecision,
     assess_suggestion,
 )

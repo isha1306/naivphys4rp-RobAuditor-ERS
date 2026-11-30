@@ -1,4 +1,4 @@
-from .models import (
+from recovery.models import (
     RecoveryAction,
     RecoveryStrategy,
     RecoverySuggestion,
@@ -6,8 +6,8 @@ from .models import (
     PlanStatus,
 )
 
-from .risk_assessor import RiskAssessment, RiskDecision
-from .plan_generator import generate_recovery_plan
+from recovery.risk_assessor import RiskAssessment, RiskDecision
+from recovery.plan_generator import generate_recovery_plan
 
 
 def make_suggestion(verifier_id, action_name, confidence=0.8, risk=0.2):

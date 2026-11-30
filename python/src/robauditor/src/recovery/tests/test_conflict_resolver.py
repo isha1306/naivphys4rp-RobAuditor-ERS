@@ -1,10 +1,10 @@
-from .models import (
+from recovery.models import (
     RecoveryAction,
     RecoveryStrategy,
     RecoverySuggestion,
 )
 
-from .conflict_resolver import (
+from recovery.conflict_resolver import (
     ConflictType,
     classify_pair,
     resolve_conflicts,

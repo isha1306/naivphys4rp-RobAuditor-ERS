@@ -1,4 +1,4 @@
-from .models import (
+from recovery.models import (
     RecoveryAction,
     RecoveryPlan,
     RecoveryStrategy,
@@ -6,7 +6,7 @@ from .models import (
     PlanStatus,
 )
 
-from .plan_validator import validate_plan
+from recovery.plan_validator import validate_plan
 
 
 def make_context(

@@ -1,6 +1,6 @@
 import pytest
 
-from .failure_injector import (
+from recovery.failure_injector import (
     FAILURE_STAGES,
     FailureInjector,
     InjectedFailure,

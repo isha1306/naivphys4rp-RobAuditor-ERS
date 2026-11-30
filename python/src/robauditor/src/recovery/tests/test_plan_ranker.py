@@ -1,11 +1,11 @@
-from .models import (
+from recovery.models import (
     RecoveryAction,
     RecoveryPlan,
     RecoveryStrategy,
     PlanStatus,
 )
 
-from .plan_ranker import (
+from recovery.plan_ranker import (
     RankingWeights,
     calculate_plan_score,
     rank_plans,

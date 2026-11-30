@@ -1,11 +1,11 @@
-from .models import (
+from recovery.models import (
     RecoveryAction,
     RecoveryStrategy,
     RecoverySuggestion,
     VerifierResult,
 )
 
-from .suggestion_normalizer import normalize_suggestions
+from recovery.suggestion_normalizer import normalize_suggestions
 
 
 def test_normalize_suggestions():
